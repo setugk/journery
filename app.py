@@ -33,7 +33,7 @@ DEMO_MODE       = os.environ.get("DEMO_MODE") == "1"
 # traffic. Never set this on prod/beta (self-hosted instances get no
 # analytics of any kind — see README's privacy promise). Empty = no beacon.
 CF_BEACON_TOKEN = os.environ.get("CF_BEACON_TOKEN", "")
-APP_VERSION     = "1.31.37"
+APP_VERSION     = "1.32.0"
 # Tie asset cache-busting to the app version, so caches invalidate only when we
 # actually ship — not on every container restart (which str(time.time()) did).
 STATIC_VERSION  = APP_VERSION
@@ -148,16 +148,23 @@ def get_note(note_id):
     return jsonify(note)
 
 
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
 @app.route("/api/notes", methods=["POST"])
 @requires_auth
 def create_note():
     data = request.get_json(silent=True) or {}
+    note_id = data.get("id") or None
+    if note_id and not _UUID_RE.match(str(note_id)):
+        return jsonify({"error": "invalid id"}), 400
     return jsonify(db.create_note(
         title=data.get("title", ""),
         body=data.get("body", ""),
         folder_id=data.get("folder_id") or None,
         created_at=data.get("created_at") or None,
         tags=data.get("tags") or None,
+        note_id=note_id,
     )), 201
 
 
@@ -168,6 +175,16 @@ def update_note(note_id):
     kwargs = {k: data[k] for k in ("title", "body", "folder_id", "tags", "created_at") if k in data}
     if "folder_id" in kwargs and not kwargs["folder_id"]:
         kwargs["folder_id"] = None
+    # Offline sync sends the version its edit started from. If the note changed
+    # (or was trashed) since, refuse rather than overwrite — the client keeps
+    # its version as a separate "offline copy" note.
+    base = data.get("base_updated_at")
+    if base:
+        current = db.get_note(note_id)
+        if not current:
+            return jsonify({"error": "not found"}), 404
+        if current.get("deleted_at") or current["updated_at"] != base:
+            return jsonify({"error": "conflict", "note": current}), 409
     result = db.update_note(note_id, **kwargs)
     if not result:
         return jsonify({"error": "not found"}), 404

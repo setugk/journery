@@ -1,7 +1,7 @@
 // Journery service worker — Phase 1: offline app shell + read-only data cache.
 // Served from /sw.js (root scope) by a Flask route, re-rendered on each deploy
-// so `static_v` bumps invalidate the shell cache. Writes still require the
-// network (offline writes/sync come in a later phase).
+// so `static_v` bumps invalidate the shell cache. Offline writes (Phase 2) are
+// handled in app.js (IndexedDB outbox), not here — mutations always hit the network.
 
 const SHELL_CACHE = 'journery-shell-{{ static_v }}';
 const DATA_CACHE  = 'journery-data-v1';        // survives shell-version bumps
@@ -10,8 +10,8 @@ const SHELL = [
   '/manifest.json',
   '/static/style.css?v={{ static_v }}',
   '/static/app.js?v={{ static_v }}',
-  // demo.js is loaded via the HTML <script> tag and runtime-cached on first
-  // fetch, so it's not precached here (it's inert on non-demo instances anyway).
+  '/static/demo.js?v={{ static_v }}',
+  '/static/logo.svg?v={{ static_v }}',
 ];
 
 self.addEventListener('install', (e) => {
@@ -33,7 +33,7 @@ self.addEventListener('activate', (e) => {
 
 self.addEventListener('fetch', (e) => {
   const req = e.request;
-  if (req.method !== 'GET') return;                     // mutations: always network (offline writes = later)
+  if (req.method !== 'GET') return;                     // mutations: always network (app.js queues them offline)
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;      // ignore cross-origin
 
@@ -42,7 +42,9 @@ self.addEventListener('fetch', (e) => {
 
   if (url.pathname.startsWith('/api/')) {
     // Data: network-first (always fresh online), fall back to the last cached
-    // response when offline so notes stay readable.
+    // response when offline so notes stay readable. Cached answers carry an
+    // X-Journery-Cache header so app.js knows it's offline and can derive note
+    // views from the full cached list (fresher than a per-URL snapshot).
     e.respondWith(
       fetch(req).then((res) => {
         if (res.ok) {
@@ -50,7 +52,12 @@ self.addEventListener('fetch', (e) => {
           caches.open(DATA_CACHE).then((c) => c.put(req, copy));
         }
         return res;
-      }).catch(() => caches.match(req))
+      }).catch(() => caches.match(req).then((cached) => {
+        if (!cached) return Response.error();
+        const headers = new Headers(cached.headers);
+        headers.set('X-Journery-Cache', '1');
+        return new Response(cached.body, { status: cached.status, statusText: cached.statusText, headers });
+      }))
     );
     return;
   }

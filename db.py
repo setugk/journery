@@ -353,10 +353,16 @@ def get_note(note_id):
     return n
 
 
-def create_note(title="", body="", folder_id=None, created_at=None, tags=None):
+def create_note(title="", body="", folder_id=None, created_at=None, tags=None, note_id=None):
+    # note_id: a client-generated id for a note created offline. Replaying the
+    # same create (a retried sync) returns the existing note instead of a duplicate.
+    if note_id:
+        existing = get_note(note_id)
+        if existing:
+            return existing
     conn = get_conn()
     ts = now()
-    nid = new_id()
+    nid = note_id or new_id()
     note = {"id": nid, "title": title, "body": body,
             "folder_id": folder_id, "created_at": created_at or ts, "updated_at": ts}
     with conn:

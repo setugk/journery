@@ -1685,6 +1685,10 @@ textarea.modal-input { resize: vertical; min-height: 88px; line-height: 1.5; }
   background: var(--text-faint); flex-shrink: 0;
 }
 .offline-pill.hidden { display: none; }
+@media (max-width: 768px) {
+  /* Sit above the mobile island instead of covering its buttons. */
+  .offline-pill { bottom: calc(env(safe-area-inset-bottom, 0px) + 84px); }   /* island: 16 offset + 60 tall, then an 8 gap */
+}
 
 /* ── Settings view ─────────────────────────────────────────────────────── */
 

@@ -79,14 +79,251 @@ let contextMenuNote = null;
 async function api(method, path, body) {
   // Demo mode: serve everything from the browser-local store (see demo.js).
   if (window.DEMO_MODE && window.demoApi) return window.demoApi(method, path, body);
+  if (method === "GET" && /^\/api\/notes(\?|\/[^/?]+$|$)/.test(path)) return notesGet(path);
+  if (method === "GET" && path.startsWith("/api/trash")) {
+    try { return await netApi(method, path); } catch (e) { if (e.network) return []; throw e; }
+  }
+  return netApi(method, path, body);
+}
+
+// Raw network call. A thrown error carries .network (no connection: fetch threw,
+// or the service worker had nothing cached) or .status/.data (the server answered).
+async function netFetch(method, path, body) {
   const opts = { method, headers: {} };
   if (body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
   }
-  const res = await fetch(path, opts);
-  if (!res.ok) throw new Error(await res.text());
-  return res.json();
+  let res;
+  try { res = await fetch(path, opts); }
+  catch (e) { e.network = true; throw e; }
+  if (!res.ok) {
+    const text = await res.text();
+    const err = new Error(text);
+    err.status = res.status;
+    try { err.data = JSON.parse(text); } catch (_) {}
+    throw err;
+  }
+  return res;
+}
+async function netApi(method, path, body) {
+  return (await netFetch(method, path, body)).json();
+}
+
+// ── Offline (Phase 2: read everything, edit, create) ─────────────────────────
+// Reads: when the service worker answers from its cache (X-Journery-Cache), every
+// notes view is derived from the cached full list — the freshest copy on the
+// device, since loadAll/syncCheck refetch it — rather than per-URL snapshots.
+// Writes: a save that fails for lack of a connection lands in an IndexedDB outbox
+// (one snapshot per note) and is shown on top of server data until flushOutbox()
+// delivers it. Edits carry base_updated_at; if the note changed elsewhere the
+// server refuses (409) and the offline version is kept as a separate note.
+// Online saves are untouched. Spec: docs/offline-phase2-design.md.
+
+function offlineError() { const e = new Error("offline"); e.network = true; return e; }
+
+function uuid4() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const b = crypto.getRandomValues(new Uint8Array(16));   // plain-HTTP LAN: no randomUUID
+  b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+  const h = [...b].map(x => x.toString(16).padStart(2, "0")).join("");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+function noteMatches(n, params) {
+  const folder = params.get("folder_id"), tag = params.get("tag");
+  const year = params.get("year"), q = params.get("q");
+  if (folder === "root" ? n.folder_id : folder && n.folder_id !== folder) return false;
+  if (tag && !(n.tags || []).includes(tag)) return false;
+  if (year && String(n.created_at || "").slice(0, 4) !== String(year)) return false;
+  if (q && !`${n.title || ""} ${n.body || ""}`.toLowerCase().includes(q.toLowerCase())) return false;
+  return true;
+}
+
+async function notesFromCache(path) {
+  const res = window.caches && await caches.match("/api/notes");
+  if (!res) throw offlineError();
+  const all = await res.json();
+  const url = new URL(path, location.origin);
+  const id = url.pathname.split("/")[3];
+  if (id) return all.find(n => n.id === id) || null;
+  return all.filter(n => noteMatches(n, url.searchParams));
+}
+
+async function notesGet(path) {
+  const id = new URL(path, location.origin).pathname.split("/")[3];
+  let data;
+  try {
+    const res = await netFetch("GET", path);
+    if (!res.headers.get("X-Journery-Cache")) data = await res.json();
+  } catch (e) {
+    // A note created offline isn't on the server yet — the outbox has it.
+    if (!(e.network || (e.status === 404 && id && outbox.has(id)))) throw e;
+  }
+  if (data === undefined) {
+    try { data = await notesFromCache(path); }
+    catch (e) { if (!id) throw e; data = null; }
+  }
+  await outboxReady;
+  if (id) {
+    const pending = outbox.get(id);
+    if (pending) return pendingNote(pending, data);
+    if (!data) throw offlineError();
+    return data;
+  }
+  if (!outbox.size) return data;
+  const params = new URL(path, location.origin).searchParams;
+  const listed = new Set(data.map(n => n.id));
+  const merged = data.map(n => outbox.has(n.id) ? pendingNote(outbox.get(n.id), n) : n);
+  const added = [...outbox.values()]
+    .filter(e => !listed.has(e.id))
+    .map(e => pendingNote(e, null))
+    .filter(n => noteMatches(n, params));
+  return [...added, ...merged];
+}
+
+// A queued snapshot laid over the server's copy (or standing alone if new).
+function pendingNote(e, base) {
+  return {
+    ...(base || { created_at: e.created_at, deleted_at: null }),
+    id: e.id, title: e.title, body: e.body, tags: e.tags,
+    folder_id: base ? base.folder_id : e.folder_id,
+    updated_at: e.queued_at,
+  };
+}
+
+const outbox = new Map();     // id → { id, title, body, tags, folder_id, created_at, isNew, base_updated_at, queued_at, copyId?, failed? }
+let outboxDb = null;
+const outboxReady = (async () => {
+  if (window.DEMO_MODE || !window.indexedDB) return;
+  try {
+    outboxDb = await new Promise((resolve, reject) => {
+      const req = indexedDB.open("journery-offline", 1);
+      req.onupgradeneeded = () => req.result.createObjectStore("outbox", { keyPath: "id" });
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    (await idbReq(outboxStore("readonly").getAll())).forEach(e => outbox.set(e.id, e));
+    updateOfflinePill();
+  } catch (_) { outboxDb = null; }   // no IndexedDB: the queue lives in memory only
+})();
+
+function idbReq(r) {
+  return new Promise((resolve, reject) => { r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
+}
+function outboxStore(mode) { return outboxDb.transaction("outbox", mode).objectStore("outbox"); }
+async function outboxPut(e) {
+  outbox.set(e.id, e);
+  if (outboxDb) await idbReq(outboxStore("readwrite").put(e));
+  updateOfflinePill();
+}
+async function outboxDelete(id) {
+  outbox.delete(id);
+  if (outboxDb) await idbReq(outboxStore("readwrite").delete(id));
+  updateOfflinePill();
+}
+
+let askedPersist = false;
+async function queueNoteSave(note, fields) {
+  await outboxReady;
+  if (!askedPersist && navigator.storage && navigator.storage.persist) {
+    askedPersist = true;   // makes iOS less likely to evict the queue
+    navigator.storage.persist().catch(() => {});
+  }
+  const prev = note.id && outbox.get(note.id);
+  const e = {
+    id: note.id || uuid4(),
+    isNew: prev ? prev.isNew : !note.id,
+    base_updated_at: prev ? prev.base_updated_at : (note.id ? note.updated_at : null),
+    created_at: note.created_at || new Date().toISOString(),
+    folder_id: note.folder_id || null,
+    ...fields,
+    queued_at: new Date().toISOString(),
+  };
+  await outboxPut(e);
+  return pendingNote(e, note.id ? note : null);
+}
+
+let flushing = false;
+async function flushOutbox() {
+  await outboxReady;
+  if (flushing || !outbox.size || window.DEMO_MODE) return;
+  flushing = true;
+  try {
+    const pass = async () => {
+      for (const id of [...outbox.keys()]) if (!(await flushOne(id))) break;
+    };
+    // One flusher across tabs, so two tabs can't both send the same edit.
+    if (navigator.locks) await navigator.locks.request("journery-outbox", pass);
+    else await pass();
+  } catch (_) {
+  } finally {
+    flushing = false;
+    updateOfflinePill();
+  }
+}
+
+// Sends one queued note. Returns false when there's no connection (stop the pass).
+async function flushOne(id) {
+  const e = outboxDb ? await idbReq(outboxStore("readonly").get(id)) : outbox.get(id);
+  if (!e) { outbox.delete(id); return true; }   // another tab already sent it
+  const fields = { title: e.title, body: e.body, tags: e.tags };
+  let saved;
+  try {
+    saved = e.isNew
+      ? await netApi("POST", "/api/notes", { id: e.id, ...fields, folder_id: e.folder_id, created_at: e.created_at })
+      : await netApi("PUT", `/api/notes/${e.id}`, { ...fields, base_updated_at: e.base_updated_at });
+  } catch (err) {
+    if (err.network) return false;
+    if (err.status === 409 || err.status === 404) {
+      try { await keepOfflineCopy(e, err.data && err.data.note); }
+      catch (err2) { if (err2.network) return false; await outboxPut({ ...(outbox.get(id) || e), failed: true }); }
+      return true;
+    }
+    await outboxPut({ ...(outbox.get(id) || e), failed: true });   // server error: keep it, retry later
+    return true;
+  }
+  // Edits typed while this was in flight stay queued, now based on the saved version.
+  const latest = outbox.get(id);
+  if (latest && latest.queued_at !== e.queued_at) {
+    await outboxPut({ ...latest, isNew: false, base_updated_at: saved.updated_at, failed: false });
+  } else {
+    await outboxDelete(id);
+    const idx = state.notes.findIndex(n => n.id === id);
+    if (idx !== -1) state.notes[idx] = saved;
+    if (state.note && state.note.id === id && !state.saving) {
+      state.note = saved;
+      renderNoteDates(saved);
+      if (autosaveEl.textContent === "Saved on this device") setAutosave("Saved");
+    }
+  }
+  return true;
+}
+
+// The note changed (or was deleted) on another device while this one was offline.
+// Never overwrite either side: the offline version becomes its own note.
+async function keepOfflineCopy(e, serverNote) {
+  const latest = outbox.get(e.id);
+  if (!e.copyId) {   // stable id → a retry can't create a second copy
+    e.copyId = uuid4();
+    await outboxPut({ ...(latest || e), copyId: e.copyId });
+  }
+  const copy = await netApi("POST", "/api/notes", {
+    id: e.copyId,
+    title: `${e.title || "Untitled"} (offline copy)`,
+    body: e.body, tags: e.tags,
+    folder_id: serverNote ? serverNote.folder_id : null,
+    created_at: e.created_at,
+  });
+  await outboxDelete(e.id);
+  // If that note is open, the editor holds the offline text — keep editing it as the copy.
+  if (state.note && state.note.id === e.id) {
+    state.note = copy;
+    noteTitle.value = copy.title;
+    renderNoteDates(copy);
+    if (latest && latest.queued_at !== e.queued_at) scheduleSave();   // newer typing goes into the copy
+  }
+  showToast("Edited on two devices — kept both versions");
 }
 
 // ── Dark mode ─────────────────────────────────────────────────────────────────
@@ -430,6 +667,9 @@ const SETTINGS_SECTION_LABELS = {
 // User-facing changelog. Curated highlights only — major features per release,
 // with smaller stuff rolled up as "Bug fixes & improvements". Newest first.
 const CHANGELOG = [
+  { version: "1.32", date: "Oct 29, 2026", changes: [
+    "Write offline — on a plane or with no signal, you can still read every note, edit them, and start new ones. Changes are saved on your device and sync on their own when you're back online. If the same note was changed on another device meanwhile, both versions are kept.",
+  ]},
   { version: "1.31", date: "Aug 4, 2026", changes: [
     "Clearer way to start writing — the New note button in the sidebar is now labeled and colored, and the empty editor greets you with a New note button too, so it's obvious how to begin a fresh entry.",
     "Connect AI to your journal (MCP) — a new opt-in Connections setting lets an AI assistant read, search, create, tag, and organize your notes. Works with any MCP client (Claude Code, the Claude API, and others). Give each connection its own named token, see which one is active and when it was last used, and revoke any of them any time. Off by default; an AI can never permanently delete a note.",
@@ -2707,30 +2947,34 @@ async function saveNoteNow() {
   setAutosave("Saving…");
   saveBtn.classList.add("saving");
   try {
-    let updated;
-    if (savingNote.id === null) {
-      updated = await api("POST", "/api/notes", {
-        title: noteTitle.value,
-        body: noteBody.innerHTML,
-        folder_id: savingNote.folder_id,
-        tags: currentTags(),
-      });
-      state.notes.unshift(updated);
-      showToast("Note created");
+    const fields = { title: noteTitle.value, body: noteBody.innerHTML, tags: currentTags() };
+    let updated, queued = false;
+    if (savingNote.id !== null && outbox.has(savingNote.id)) {
+      // Already waiting to sync — stay in the queue so edits land in order.
+      updated = await queueNoteSave(savingNote, fields);
+      queued = true;
+      flushOutbox();
     } else {
-      updated = await api("PUT", `/api/notes/${savingNote.id}`, {
-        title: noteTitle.value,
-        body:  noteBody.innerHTML,
-        tags:  currentTags(),
-      });
-      const idx = state.notes.findIndex(n => n.id === updated.id);
-      if (idx !== -1) state.notes[idx] = updated;
+      try {
+        updated = savingNote.id === null
+          ? await api("POST", "/api/notes", { ...fields, folder_id: savingNote.folder_id })
+          : await api("PUT", `/api/notes/${savingNote.id}`, fields);
+      } catch (e) {
+        if (!e.network || window.DEMO_MODE) throw e;
+        // No connection: keep it on this device; it syncs when we're back online.
+        updated = await queueNoteSave(savingNote, fields);
+        queued = true;
+      }
     }
+    const idx = state.notes.findIndex(n => n.id === updated.id);
+    if (idx !== -1) state.notes[idx] = updated;
+    else if (savingNote.id === null) state.notes.unshift(updated);
+    if (savingNote.id === null && !queued) showToast("Note created");
     if (state.note === savingNote) {
       state.dirty = false;
       state.note = updated;
       renderNoteDates(updated);
-      setAutosave("Saved");
+      setAutosave(queued ? "Saved on this device" : "Saved");
       setTimeout(() => { if (autosaveEl.textContent === "Saved") setAutosave(""); }, 2000);
     }
     renderNotesList();
@@ -5333,6 +5577,7 @@ async function deleteFolder(folder) {
 // ── Sync polling ──────────────────────────────────────────────────────────────
 
 async function syncCheck() {
+  flushOutbox();
   try {
     const { version } = await api("GET", "/api/sync");
     if (version && version !== state.syncVersion) {
@@ -5364,7 +5609,7 @@ async function syncCheck() {
 // safe. Scroll position is preserved so a long note doesn't jump.
 async function refreshOpenNoteFromServer() {
   const cur = state.note;
-  if (!cur || !cur.id || state.dirty || state.saving) return;
+  if (!cur || !cur.id || state.dirty || state.saving || outbox.has(cur.id)) return;
   let fresh;
   try { fresh = await api("GET", `/api/notes/${cur.id}`); } catch { return; }
   // Re-check after the await — the user may have switched notes or started editing.
@@ -5558,13 +5803,16 @@ if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("/sw.js").catch(() => {});
   });
 }
-// Show an "Offline" pill so it's clear edits won't save yet. navigator.onLine
-// catches airplane-mode / no-network; a save that fails while "online" (e.g. the
-// server is unreachable) still surfaces as "Save failed" in the editor.
+// Offline / sync status pill. navigator.onLine catches airplane mode; it also
+// stays up while queued offline edits are waiting to reach the server.
 function updateOfflinePill() {
-  offlinePill.classList.toggle("hidden", navigator.onLine);
+  const n = outbox.size;
+  const failed = [...outbox.values()].some(e => e.failed);
+  offlinePill.textContent = !navigator.onLine ? (n ? `Offline · ${n} to sync` : "Offline")
+    : failed ? "Couldn't sync — will retry" : `Syncing ${n}…`;
+  offlinePill.classList.toggle("hidden", navigator.onLine && !n);
 }
-window.addEventListener("online", updateOfflinePill);
+window.addEventListener("online", () => { updateOfflinePill(); flushOutbox(); });
 window.addEventListener("offline", updateOfflinePill);
 updateOfflinePill();
 
