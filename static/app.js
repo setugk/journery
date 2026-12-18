@@ -668,7 +668,7 @@ const SETTINGS_SECTION_LABELS = {
 // with smaller stuff rolled up as "Bug fixes & improvements". Newest first.
 const CHANGELOG = [
   { version: "1.32", date: "Oct 29, 2026", changes: [
-    "Cleaner spacing in notes. Paragraphs, headings, lists, checklists, code blocks and dividers now follow one set of spacing rules, so text after a list no longer sticks to it, and each heading sits with the text it introduces. On phones, the cursor in a new note now lines up with \"Start writing…\".",
+    "Cleaner spacing in notes. Paragraphs, headings, lists, checklists, code blocks and dividers now follow one set of spacing rules, so text after a list no longer sticks to it, and each heading sits with the text it introduces. The cursor in a new note now lines up with \"Start writing…\", on phones and desktop, even after you switch the line to a heading or quote.",
     "Write offline — on a plane or with no signal, you can still read every note, edit them, and start new ones. Changes are saved on your device and sync on their own when you're back online. If the same note was changed on another device meanwhile, both versions are kept.",
   ]},
   { version: "1.31", date: "Aug 4, 2026", changes: [
@@ -2735,6 +2735,7 @@ async function openNote(note) {
   suppressUndoTracking = true;
   noteBody.innerHTML = "";
   bodyPlaceholder.classList.remove("hidden");
+  bodyPlaceholder.removeAttribute("style"); // drop any heading typography from the last note
   renderTagChips(note.tags || []);
   renderNoteDates(note);
   setAutosave("");
@@ -2903,8 +2904,35 @@ function bodyToHtml(text) {
 }
 
 function updateNoteBodyPlaceholder() {
-  const isEmpty = !noteBody.textContent.trim() && !noteBody.querySelector('ul,ol,img');
+  const isEmpty = !noteBody.textContent.trim() && !noteBody.querySelector('ul,ol,img,hr');
   bodyPlaceholder.classList.toggle("hidden", !isEmpty);
+  if (isEmpty) syncPlaceholderToFirstLine();
+}
+
+// The placeholder stands in for the first line's text, so it has to wear that
+// line's typography and sit on its content box, or the caret (sized and placed
+// by the line's own block) drifts away from it. An empty body or a plain
+// paragraph matches the CSS default. Once the empty line becomes a heading,
+// quote or code block, copy that block's computed font and position: read from
+// the live styles, never duplicated, so it can't drift when those styles change.
+function syncPlaceholderToFirstLine() {
+  const ph = bodyPlaceholder;
+  ph.removeAttribute("style");
+  const block = noteBody.firstElementChild;
+  if (!block || block.tagName === "DIV" || block.tagName === "P" || block.tagName === "BR") return;
+  // Font comes from the element the caret actually types into (e.g. <code> in a <pre>).
+  let inner = block;
+  while (inner.firstElementChild && inner.firstElementChild.tagName !== "BR") inner = inner.firstElementChild;
+  const font = getComputedStyle(inner), box = getComputedStyle(block);
+  const b = block.getBoundingClientRect(), w = ph.parentElement.getBoundingClientRect();
+  const px = (v) => parseFloat(v) || 0;
+  Object.assign(ph.style, {
+    top: `${b.top - w.top + px(box.borderTopWidth) + px(box.paddingTop)}px`,
+    left: `${b.left - w.left + px(box.borderLeftWidth) + px(box.paddingLeft)}px`,
+    right: `${w.right - b.right + px(box.borderRightWidth) + px(box.paddingRight)}px`,
+    fontFamily: font.fontFamily, fontSize: font.fontSize, fontWeight: font.fontWeight,
+    fontStyle: font.fontStyle, letterSpacing: font.letterSpacing, lineHeight: box.lineHeight,
+  });
 }
 
 // ── Auto-save ─────────────────────────────────────────────────────────────────
@@ -4464,6 +4492,7 @@ function applyFormat(fmt) {
     const current = document.queryCommandValue('formatBlock').toLowerCase();
     const block = fmt === 'p' ? 'div' : fmt === 'quote' ? 'blockquote' : fmt;
     document.execCommand('formatBlock', false, current === block ? 'div' : block);
+    updateNoteBodyPlaceholder();
     scheduleSave();
     if (!isTouch) requestAnimationFrame(showFormatBar);
     return;

@@ -1036,9 +1036,11 @@ body {
 .note-body-wrap { position: relative; }
 .note-body-placeholder {
   position: absolute;
-  /* Match .note-body-input's padding-top so the placeholder text shares the
-     caret's line box (same font-size + 1.7 line-height) and the two align. */
-  top: 16px; left: 28px; right: 28px;
+  /* Sit on .note-body-input's first line: its 1px border-top + 16px padding-top,
+     same font-size + line-height, so the hint lands exactly where typed text
+     will. When the first line is a heading/quote, JS copies that block's font
+     and position instead (syncPlaceholderToFirstLine). */
+  top: 17px; left: 28px; right: 28px;
   pointer-events: none;
   user-select: none;
   font-size: var(--fs-16); line-height: 1.7;
@@ -2151,8 +2153,8 @@ textarea.modal-input { resize: vertical; min-height: 88px; line-height: 1.5; }
   .note-title-input { flex-shrink: 0; padding: 20px 20px 12px; font-size: var(--fs-28); }
   .note-tags-row { padding: 0 20px 12px; }
   .note-body-input { flex: none; min-height: calc(100dvh - 210px); padding: 16px 20px max(env(safe-area-inset-bottom), 24px); font-size: var(--fs-17); line-height: 1.75; }
-  /* No `top` here: it inherits 16px, the body's padding-top, so the placeholder
-     shares the caret's line box. A stale 14px put the caret 2px low on mobile. */
+  /* No `top` here: it inherits 17px (body border + padding-top), matching the
+     first line. A stale 14px override once put the caret 3px low on mobile. */
   .note-body-placeholder { left: 20px; right: 20px; font-size: var(--fs-17); line-height: 1.75; }
 
   /* Line the search icon up under the header's back chevron. The chevron glyph
