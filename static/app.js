@@ -668,7 +668,7 @@ const SETTINGS_SECTION_LABELS = {
 // with smaller stuff rolled up as "Bug fixes & improvements". Newest first.
 const CHANGELOG = [
   { version: "1.32", date: "Oct 29, 2026", changes: [
-    "Cleaner spacing in notes. Paragraphs, headings, lists, checklists, code blocks and dividers now follow one set of spacing rules, so text after a list no longer sticks to it, and each heading sits with the text it introduces. The cursor in a new note now lines up with \"Start writing…\", on phones and desktop, even after you switch the line to a heading or quote.",
+    "Cleaner spacing in notes. Paragraphs, headings, lists, checklists, code blocks and dividers now follow one set of spacing rules, so text after a list no longer sticks to it, and each heading sits with the text it introduces. The cursor in a new note now lines up with \"Start writing…\", on phones and desktop, even after you switch the line to a heading or quote. Bullet dots are a little larger, too.",
     "Write offline — on a plane or with no signal, you can still read every note, edit them, and start new ones. Changes are saved on your device and sync on their own when you're back online. If the same note was changed on another device meanwhile, both versions are kept.",
   ]},
   { version: "1.31", date: "Aug 4, 2026", changes: [
