@@ -667,6 +667,9 @@ const SETTINGS_SECTION_LABELS = {
 // User-facing changelog. Curated highlights only — major features per release,
 // with smaller stuff rolled up as "Bug fixes & improvements". Newest first.
 const CHANGELOG = [
+  { version: "1.33", date: "Dec 19, 2026", changes: [
+    "Fold sections under a heading. Every heading has a small arrow beside it: tap it to tuck away everything below, down to the next heading of the same size or bigger, and tap again to bring it back. Sections start open, and a folded one stays folded on this device until you open it.",
+  ]},
   { version: "1.32", date: "Oct 29, 2026", changes: [
     "Cleaner spacing in notes. Paragraphs, headings, lists, checklists, code blocks and dividers now follow one set of spacing rules, so text after a list no longer sticks to it, and each heading sits with the text it introduces. The cursor in a new note now lines up with \"Start writing…\", on phones and desktop, even after you switch the line to a heading or quote. Bullet dots are a little larger, too.",
     "Write offline — on a plane or with no signal, you can still read every note, edit them, and start new ones. Changes are saved on your device and sync on their own when you're back online. If the same note was changed on another device meanwhile, both versions are kept.",
@@ -2720,8 +2723,289 @@ function showEditorBody() {
 
 const isMobile = () => window.innerWidth <= 768;
 
+// ── Collapsible headings ──────────────────────────────────────────────────────
+// Every top-level heading folds the blocks under it, up to the next heading of
+// the same or a higher level, so an H2 folds its H3s too. Sections start open.
+// A fold is view state, kept per device in localStorage like the sidebar's
+// expand/collapse. It never goes into the note: folding doesn't save, sync, mark
+// the note edited or add an undo step. The live truth is a Set of heading
+// elements, so renaming a folded heading keeps it folded; on open, headings are
+// matched back by tag + text + occurrence. Hiding is a generated stylesheet of
+// nth-child rules, so the note's HTML is never touched.
+const FOLD_KEY = "journery.folds";
+const FOLD_MS = 220;
+const foldedHeadings = new Set();
+const foldCollapsing = new Set();   // folded but still animating shut, so not hidden yet
+const foldRuns = new Map();         // heading → { anims, dir } while it animates
+let foldsArmed = false;             // false while a note's content is being swapped in
+let foldPersistTimer = null;
+let lastTouchFoldAt = 0;
+const foldStyle = document.createElement("style");
+document.head.appendChild(foldStyle);
+const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)");
+
+const headingLevel = el => /^H[1-3]$/.test(el?.tagName) ? +el.tagName[1] : 0;
+const isFoldHeading = el => el?.parentNode === noteBody && headingLevel(el) > 0;
+
+function foldSection(h) {
+  const out = [], lvl = headingLevel(h);
+  for (let n = h.nextElementSibling; n; n = n.nextElementSibling) {
+    const l = headingLevel(n);
+    if (l && l <= lvl) break;
+    out.push(n);
+  }
+  return out;
+}
+
+function renderFolds() {
+  for (const h of foldedHeadings) {
+    if (!isFoldHeading(h)) { foldedHeadings.delete(h); foldCollapsing.delete(h); }
+  }
+  let css = "";
+  if (foldedHeadings.size) {
+    const kids = noteBody.children, hide = [], turned = [];
+    for (let i = 0; i < kids.length; i++) {
+      const h = kids[i];
+      if (!foldedHeadings.has(h)) continue;
+      turned.push(i + 1);
+      if (foldCollapsing.has(h)) continue;
+      const lvl = headingLevel(h);
+      for (let j = i + 1; j < kids.length; j++) {
+        const l = headingLevel(kids[j]);
+        if (l && l <= lvl) break;
+        hide.push(j + 1);
+      }
+    }
+    const sel = i => `#note-body > :nth-child(${i})`;
+    if (hide.length) css += [...new Set(hide)].map(sel).join(",") + "{display:none !important}";
+    css += turned.map(i => sel(i) + "::before").join(",") + "{transform:none;background-color:var(--text-muted)}";
+  }
+  if (foldStyle.textContent !== css) foldStyle.textContent = css;
+}
+
+// "H2|Plans|0" = the first top-level H2 that reads "Plans".
+function foldSignatures() {
+  const seen = new Map(), sigs = [];
+  for (const el of noteBody.children) {
+    if (!headingLevel(el)) continue;
+    const key = el.tagName + "|" + el.textContent.trim();
+    const n = seen.get(key) || 0;
+    seen.set(key, n + 1);
+    if (foldedHeadings.has(el)) sigs.push(key + "|" + n);
+  }
+  return sigs;
+}
+function applyFoldSignatures(sigs) {
+  cancelFoldRuns();
+  foldedHeadings.clear();
+  const want = new Set(sigs || []);
+  if (want.size) {
+    const seen = new Map();
+    for (const el of noteBody.children) {
+      if (!headingLevel(el)) continue;
+      const key = el.tagName + "|" + el.textContent.trim();
+      const n = seen.get(key) || 0;
+      seen.set(key, n + 1);
+      if (want.has(key + "|" + n)) foldedHeadings.add(el);
+    }
+  }
+  renderFolds();
+}
+function readFoldStore() {
+  try { return JSON.parse(localStorage.getItem(FOLD_KEY)) || {}; } catch (_) { return {}; }
+}
+function persistFolds() {
+  clearTimeout(foldPersistTimer);
+  foldPersistTimer = null;
+  const id = state.note?.id;
+  if (!foldsArmed || !id) return;
+  const store = readFoldStore(), sigs = foldSignatures();
+  if (sigs.length) store[id] = sigs; else delete store[id];
+  try { localStorage.setItem(FOLD_KEY, JSON.stringify(store)); } catch (_) {}
+}
+// Load the folds saved for the open note (call once its content is in place).
+function armFolds(sigs) {
+  applyFoldSignatures(sigs ?? readFoldStore()[state.note?.id]);
+  foldsArmed = true;
+}
+// Save the current note's folds and forget them, before its content goes away.
+function disarmFolds() {
+  persistFolds();
+  foldsArmed = false;
+  applyFoldSignatures([]);
+}
+// Run fn with every section showing, for reads that skip hidden text (innerText).
+function withFoldsOpen(fn) {
+  if (foldStyle.sheet) foldStyle.sheet.disabled = true;
+  try { return fn(); } finally { if (foldStyle.sheet) foldStyle.sheet.disabled = false; }
+}
+
+function cancelFoldRuns() {
+  for (const run of foldRuns.values()) run.anims.forEach(a => a.cancel());
+  foldRuns.clear();
+  foldCollapsing.clear();
+}
+// Height, margin, padding and border go to 0 together, so the blocks below slide
+// up and nothing jumps when the section finally switches to display:none.
+function startFoldRun(h, dir) {
+  if (reduceMotion.matches) return false;
+  const els = foldSection(h).filter(el => getComputedStyle(el).display !== "none");
+  if (!els.length || els.length > 80) return false;
+  const shut = { height: "0px", marginTop: "0px", paddingTop: "0px", paddingBottom: "0px",
+                 borderTopWidth: "0px", borderBottomWidth: "0px", opacity: 0,
+                 overflow: "hidden", clipPath: "inset(0)" };
+  const anims = els.map(el => {
+    const cs = getComputedStyle(el);
+    const open = { height: cs.height, marginTop: cs.marginTop, paddingTop: cs.paddingTop,
+                   paddingBottom: cs.paddingBottom, borderTopWidth: cs.borderTopWidth,
+                   borderBottomWidth: cs.borderBottomWidth, opacity: 1,
+                   overflow: "hidden", clipPath: "inset(0)" };
+    return el.animate(dir === "collapse" ? [open, shut] : [shut, open],
+                      { duration: FOLD_MS, easing: "cubic-bezier(0.2, 0, 0, 1)", fill: "forwards" });
+  });
+  const run = { anims, dir };
+  foldRuns.set(h, run);
+  anims[anims.length - 1].onfinish = () => finishFoldRun(h, run);
+  if (els.some(el => el.matches("pre") || el.querySelector("pre"))) {
+    const tick = () => { if (foldRuns.get(h) !== run) return; syncCodeCopy(); requestAnimationFrame(tick); };
+    requestAnimationFrame(tick);
+  }
+  return true;
+}
+function finishFoldRun(h, run) {
+  if (foldRuns.get(h) !== run) return;
+  foldRuns.delete(h);
+  if (run.dir === "collapse") { foldCollapsing.delete(h); renderFolds(); moveCaretOutOfFold(h); }
+  run.anims.forEach(a => a.cancel());
+  scheduleCodeCopySync();
+}
+// A caret left inside a section that just folded would type into hidden text.
+function moveCaretOutOfFold(h) {
+  const sel = window.getSelection();
+  if (document.activeElement !== noteBody || !sel || !sel.rangeCount) return;
+  const at = sel.getRangeAt(0).endContainer;
+  const el = at.nodeType === 1 ? at : at.parentElement;
+  if (!el || !noteBody.contains(el) || el.getClientRects().length) return;
+  const r = document.createRange();
+  r.selectNodeContents(h);
+  r.collapse(false);
+  sel.removeAllRanges();
+  sel.addRange(r);
+}
+
+function setFold(h, fold, animate = true) {
+  if (foldedHeadings.has(h) === fold) return;
+  if (fold) foldedHeadings.add(h); else foldedHeadings.delete(h);
+  const run = foldRuns.get(h);
+  if (run && animate) {
+    // Mid-animation: play the same motion back the other way.
+    run.dir = fold ? "collapse" : "expand";
+    if (fold) foldCollapsing.add(h); else foldCollapsing.delete(h);
+    run.anims.forEach(a => a.reverse());
+    renderFolds();
+  } else {
+    if (run) { foldRuns.delete(h); run.anims.forEach(a => a.cancel()); }
+    foldCollapsing.delete(h);
+    if (fold) {
+      foldCollapsing.add(h);
+      renderFolds();                       // the chevron turns right away
+      if (!animate || !startFoldRun(h, "collapse")) {
+        foldCollapsing.delete(h);
+        renderFolds();
+        moveCaretOutOfFold(h);
+      }
+    } else {
+      renderFolds();                       // the section shows, then grows in
+      if (animate) startFoldRun(h, "expand");
+    }
+  }
+  persistFolds();
+  scheduleCodeCopySync();
+}
+// Show a block that sits inside one or more folded sections.
+function revealBlock(el) {
+  for (const h of [...foldedHeadings]) if (foldSection(h).includes(el)) setFold(h, false, false);
+}
+
+// The chevron hangs in the gutter left of the heading. Like the checklist box,
+// the tap is caught on pointer-down by the row's Y position, and preventDefault'd
+// so it never moves the caret or raises the keyboard.
+function tryToggleFold(e, clientX, clientY, isTouch) {
+  if (clientY == null) return;
+  const bodyLeft = noteBody.getBoundingClientRect().left;
+  let h = null;
+  for (const el of noteBody.children) {
+    if (!headingLevel(el)) continue;
+    const r = el.getBoundingClientRect();
+    if (r.height && clientY >= r.top && clientY <= r.bottom) { h = el; break; }
+  }
+  if (!h || clientX >= h.getBoundingClientRect().left || clientX < bodyLeft) return;
+  e.preventDefault();
+  const now = Date.now();
+  if (!isTouch && now - lastTouchFoldAt < 700) return;   // the mousedown echo of a tap
+  if (isTouch) lastTouchFoldAt = now;
+  setFold(h, !foldedHeadings.has(h));
+}
+noteBody.addEventListener("mousedown", e => tryToggleFold(e, e.clientX, e.clientY, false));
+noteBody.addEventListener("touchstart", e => {
+  if (e.touches[0]) tryToggleFold(e, e.touches[0].clientX, e.touches[0].clientY, true);
+}, { passive: false });
+
+// Edits that would push text into a hidden section open it first: Enter or a
+// paste in a folded heading, Delete at its end, and Backspace at the start of the
+// block after a folded section. Registered before the editor's own Enter and
+// paste handlers, so the section is open by the time they run.
+function topBlockOf(node) {
+  let el = node && (node.nodeType === 1 ? node : node.parentElement);
+  while (el && el.parentNode !== noteBody) el = el.parentElement;
+  return el;
+}
+function caretAtEndOf(el) {
+  const sel = window.getSelection();
+  if (!sel || !sel.rangeCount || !sel.isCollapsed) return false;
+  const r = sel.getRangeAt(0), test = document.createRange();
+  test.selectNodeContents(el);
+  try { test.setStart(r.endContainer, r.endOffset); } catch (_) { return false; }
+  return test.toString() === "";
+}
+function openFoldAtSelection(kind) {
+  if (!foldedHeadings.size) return;
+  const sel = window.getSelection();
+  if (!sel || !sel.rangeCount) return;
+  const r = sel.getRangeAt(0);
+  const start = topBlockOf(r.startContainer), end = topBlockOf(r.endContainer);
+  if (kind === "insert") {
+    if (foldedHeadings.has(end)) setFold(end, false);
+  } else if (kind === "forward") {
+    if (foldedHeadings.has(end) && caretAtEndOf(end)) setFold(end, false);
+  } else if (kind === "backward") {
+    const prev = start?.previousElementSibling;
+    if (prev && sel.isCollapsed && caretAtStartOfLi(start) && !prev.getClientRects().length) revealBlock(prev);
+  }
+}
+noteBody.addEventListener("beforeinput", e => {
+  const t = e.inputType;
+  if (/^insert(Paragraph|LineBreak|FromPaste|FromDrop|FromYank)$/.test(t)) openFoldAtSelection("insert");
+  else if (/^delete.*Forward$/.test(t)) openFoldAtSelection("forward");
+  else if (/^delete.*Backward$/.test(t)) openFoldAtSelection("backward");
+});
+noteBody.addEventListener("paste", () => openFoldAtSelection("insert"));
+
+// Edits shift the nth-child positions, and renaming a folded heading changes how
+// it's matched next time, so re-render now and save the folds a moment later.
+new MutationObserver(() => {
+  if (!foldedHeadings.size) return;
+  renderFolds();
+  if (foldsArmed) {
+    clearTimeout(foldPersistTimer);
+    foldPersistTimer = setTimeout(persistFolds, 600);
+  }
+}).observe(noteBody, { childList: true, subtree: true, characterData: true });
+window.addEventListener("pagehide", persistFolds);
+
 async function openNote(note) {
   if (state.dirty) await saveNoteNow();
+  disarmFolds();
   state.note = note;
   noteTitle.value = note.title || "";
   // Sync the pinned header title to this note now. The IntersectionObserver only
@@ -2751,6 +3035,7 @@ async function openNote(note) {
   renderNotesList();
   requestAnimationFrame(() => {
     noteBody.innerHTML = bodyToHtml(note.body || "");
+    armFolds();
     decorateLinks();
     bodyPlaceholder.classList.toggle("hidden", (note.body || "").trim().length > 0);
     setMobileView("editor");
@@ -2965,7 +3250,7 @@ async function saveNoteNow() {
   // content onto this one's id on the next autosave tick.
   const savingNote = state.note;
 
-  const hasContent = noteTitle.value.trim() || noteBody.innerText.trim() || currentTags().length > 0;
+  const hasContent = noteTitle.value.trim() || noteBody.textContent.trim() || currentTags().length > 0;
   if (!hasContent) {
     if (state.note === savingNote && state.note.id === null) state.note = null;
     state.dirty = false;
@@ -3437,7 +3722,9 @@ function performRedo() {
 
 function applyUndoSnapshot(snap) {
   suppressUndoTracking = true;
+  const folds = foldSignatures();
   noteBody.innerHTML = snap.html;
+  armFolds(folds);
   undoRestoreCaret(snap.sel);
   updateNoteBodyPlaceholder();
   decorateLinks();
@@ -4808,7 +5095,7 @@ noteBody.addEventListener("touchstart", e => {
 
 $("copy-note-btn").addEventListener("click", () => {
   overflowMenu.classList.add("hidden");
-  const parts = [noteTitle.value.trim(), noteBody.innerText.trim()].filter(Boolean);
+  const parts = [noteTitle.value.trim(), withFoldsOpen(() => noteBody.innerText.trim())].filter(Boolean);
   navigator.clipboard.writeText(parts.join("\n\n"))
     .then(() => showToast("Copied to clipboard"))
     .catch(() => showToast("Copy failed"));
@@ -4972,6 +5259,7 @@ async function newNote() {
     return;
   }
   if (state.dirty) await saveNoteNow();
+  disarmFolds();
   const folderId = state.context.type === "folder" ? state.context.id : null;
   const initialTags = state.context.type === "tag" ? [state.context.id] : [];
   state.note = { id: null, title: "", body: "", folder_id: folderId, tags: initialTags };
@@ -4979,6 +5267,7 @@ async function newNote() {
   noteTitle.value = "";
   suppressUndoTracking = true;
   noteBody.innerHTML = "";
+  armFolds([]);
   // Deferred to a microtask — see the comment on the equivalent pattern in openNote().
   queueMicrotask(() => {
     suppressUndoTracking = false;
@@ -5649,7 +5938,9 @@ async function refreshOpenNoteFromServer() {
   state.note = fresh;
   noteTitle.value = fresh.title || "";
   suppressUndoTracking = true;
+  const folds = foldSignatures();
   noteBody.innerHTML = bodyToHtml(fresh.body || "");
+  armFolds(folds);
   decorateLinks();
   renderTagChips(fresh.tags || []);
   renderNoteDates(fresh);

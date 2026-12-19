@@ -9,6 +9,8 @@ html { height: -webkit-fill-available; }
      through in the surface color. Generated in scratchpad/gen.mjs. */
   --check-empty: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='3' width='18' height='18' rx='5'/%3E%3C/svg%3E");
   --check-done: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23000' fill-rule='evenodd' d='M8 3 h8 a5 5 0 0 1 5 5 v8 a5 5 0 0 1 -5 5 h-8 a5 5 0 0 1 -5 -5 v-8 a5 5 0 0 1 5 -5 z M6.88 13.02 L10.37 16.52 L17.19 8.25 L15.61 6.95 L10.23 13.48 L8.32 11.58 Z'/%3E%3C/svg%3E");
+  /* Heading fold chevron: the sidebar's chevron shape (Lucide chevron-right). */
+  --chev: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='9 18 15 12 9 6'/%3E%3C/svg%3E");
 
   --bg: #F5F5F5;
   --surface: #FFFFFF;
@@ -1098,6 +1100,35 @@ body {
 .note-body-input h1 { font-size: 1.6em; }
 .note-body-input h2 { font-size: 1.3em; }
 .note-body-input h3 { font-size: 1.1em; font-weight: 600; }
+/* ── Collapsible headings ──
+   Each top-level heading in the editor gets a chevron hanging in the left
+   gutter, so heading text stays aligned with the paragraphs. Open points down;
+   folded points right and darkens a step. JS writes the folded state (the hide
+   rules and the chevron turn) into a <style> of its own, never into the note.
+   The read-only note view has no chevrons. */
+#note-body > :is(h1, h2, h3) { position: relative; }
+#note-body > :is(h1, h2, h3)::before {
+  content: '';
+  position: absolute;
+  left: -22px; top: calc((1.3em - 16px) / 2);
+  width: 16px; height: 16px;
+  background-color: var(--text-faint);
+  -webkit-mask: var(--chev) center / contain no-repeat;
+          mask: var(--chev) center / contain no-repeat;
+  transform: rotate(90deg);
+  transition: transform 0.22s ease-out, background-color 0.22s ease-out;
+  cursor: pointer;
+  -webkit-user-select: none; user-select: none;
+}
+@media (hover: hover) {
+  #note-body > :is(h1, h2, h3):hover::before { background-color: var(--text-muted); }
+}
+@media (max-width: 768px) {
+  #note-body > :is(h1, h2, h3)::before { left: -18px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #note-body > :is(h1, h2, h3)::before { transition: none; }
+}
 .note-body-input b, .note-body-input strong { font-weight: 600; }
 .note-body-input i, .note-body-input em { font-style: italic; }
 .note-body-input u { text-decoration: underline; }
