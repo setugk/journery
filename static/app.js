@@ -670,6 +670,7 @@ const CHANGELOG = [
   { version: "1.33", date: "Dec 19, 2026", changes: [
     "Fold sections under a heading. Every heading has a small arrow beside it: tap it to tuck away everything below, down to the next heading of the same size or bigger, and tap again to bring it back. Sections start open, and a folded one stays folded on this device until you open it.",
     "Typing three dashes makes a divider again on phones, even when the keyboard turns them into long dashes. Dashes typed in front of existing text stay as text.",
+    "Empty notes no longer pile up as \"Untitled\". A note with no title, no text and no tags you added is deleted when you leave it.",
   ]},
   { version: "1.32", date: "Oct 29, 2026", changes: [
     "Cleaner spacing in notes. Paragraphs, headings, lists, checklists, code blocks and dividers now follow one set of spacing rules, so text after a list no longer sticks to it, and each heading sits with the text it introduces. The cursor in a new note now lines up with \"Start writing…\", on phones and desktop, even after you switch the line to a heading or quote. Bullet dots are a little larger, too.",
@@ -1561,6 +1562,7 @@ $("notes-back-btn").addEventListener("click", () => {
 });
 $("editor-back-btn").addEventListener("click", async () => {
   await saveNoteNow();
+  discardIfEmpty();
   state.note = null;
   state.dirty = false;
   clearTimeout(saveTimer);
@@ -1589,6 +1591,7 @@ appEl.addEventListener("touchend", e => {
   if (dx > 60 && dy < 80) {
     if (state.mobileView === "editor") {
       saveNoteNow();
+      discardIfEmpty();
       state.note = null;
       setMobileView("notes");
       renderNotesList();
@@ -3006,6 +3009,7 @@ window.addEventListener("pagehide", persistFolds);
 
 async function openNote(note) {
   if (state.dirty) await saveNoteNow();
+  if (!state.note || !note || state.note.id !== note.id || !note.id) discardIfEmpty();
   disarmFolds();
   state.note = note;
   noteTitle.value = note.title || "";
@@ -3018,6 +3022,8 @@ async function openNote(note) {
   // MutationObserver across both this synchronous clear and the deferred
   // rAF load below, then reset history once the real content has landed.
   suppressUndoTracking = true;
+  editorReady = false;
+  editedSinceOpen = false;
   noteBody.innerHTML = "";
   bodyPlaceholder.classList.remove("hidden");
   bodyPlaceholder.removeAttribute("style"); // drop any heading typography from the last note
@@ -3036,6 +3042,7 @@ async function openNote(note) {
   renderNotesList();
   requestAnimationFrame(() => {
     noteBody.innerHTML = bodyToHtml(note.body || "");
+    editorReady = true;
     armFolds();
     decorateLinks();
     bodyPlaceholder.classList.toggle("hidden", (note.body || "").trim().length > 0);
@@ -3190,7 +3197,7 @@ function bodyToHtml(text) {
 }
 
 function updateNoteBodyPlaceholder() {
-  const isEmpty = !noteBody.textContent.trim() && !noteBody.querySelector('ul,ol,img,hr');
+  const isEmpty = !noteBodyHasContent();
   bodyPlaceholder.classList.toggle("hidden", !isEmpty);
   if (isEmpty) syncPlaceholderToFirstLine();
 }
@@ -3232,8 +3239,65 @@ const SAVE_DEBOUNCE_MS = 700;
 
 function setAutosave(msg) { autosaveEl.textContent = msg; }
 
+// ── Empty notes leave no trace ──
+// A note left 100% empty (no title, nothing in the body, no tags you added) is
+// deleted outright, skipping Trash, when you leave it: open another note, start a
+// new one, or go back to the list. Never while it's open. Two guards keep a real
+// note safe: its content must have finished loading into the editor, and if the
+// saved copy has content, you must have edited it on this visit (so a note that
+// failed to render can't look empty and vanish). Tags a new note picked up from
+// the tag view it was created in don't count; any tag you add does.
+let editorReady = false;      // the open note's content is in the editor
+let editedSinceOpen = false;  // you changed the open note since opening it
+
+// What counts as something in the body: the same test that hides "Start writing…".
+function noteBodyHasContent(root = noteBody) {
+  return !!((root.textContent || "").replace(/[\u200b\ufeff]/g, "").trim() || root.querySelector("ul,ol,img,hr"));
+}
+function userTags(note) {
+  const auto = (note && note._autoTags) || [];
+  return currentTags().filter(t => !auto.includes(t));
+}
+function openNoteIsEmpty() {
+  const n = state.note;
+  if (!n || !editorReady || n.deleted_at) return false;
+  if (noteTitle.value.replace(/[\u200b\ufeff]/g, "").trim() || noteBodyHasContent() || userTags(n).length) return false;
+  if (editedSinceOpen) return true;
+  const saved = document.createElement("template");
+  saved.innerHTML = n.body || "";
+  return !(n.title || "").trim() && !noteBodyHasContent(saved.content);
+}
+// Call when leaving the open note, after saveNoteNow(). It decides at once, while
+// the editor still shows the note, then deletes in the background.
+function discardIfEmpty() {
+  const n = state.note;
+  if (!n) return;
+  const empty = openNoteIsEmpty();
+  delete n._autoTags;
+  if (!empty || !n.id) return;
+  const id = n.id;
+  state.notes = state.notes.filter(x => x.id !== id);
+  (async () => {
+    try {
+      const queued = outbox.get(id);
+      if (queued) await outboxDelete(id);
+      if (queued && queued.isNew) return;   // never reached the server
+      await api("DELETE", `/api/trash/${id}`);
+      state.tags = await api("GET", "/api/tags");
+      renderSidebar();
+      const all = await api("GET", "/api/notes");
+      allNotesCount.textContent = all.length || "";
+      const yearCounts = {};
+      all.forEach(x => { const y = new Date(x.created_at).getFullYear(); yearCounts[y] = (yearCounts[y] || 0) + 1; });
+      state.noteYears = Object.entries(yearCounts).sort((a, b) => b[0] - a[0]).map(([year, count]) => ({ year: parseInt(year), count }));
+      renderTimeline();
+    } catch (_) { /* offline or failed: it stays, and is checked again next time it's left */ }
+  })();
+}
+
 function scheduleSave() {
   if (!state.note || state.note.deleted_at) return;
+  editedSinceOpen = true;
   state.dirty = true;
   setAutosave("Editing…");
   clearTimeout(saveTimer);
@@ -3251,7 +3315,7 @@ async function saveNoteNow() {
   // content onto this one's id on the next autosave tick.
   const savingNote = state.note;
 
-  const hasContent = noteTitle.value.trim() || noteBody.textContent.trim() || currentTags().length > 0;
+  const hasContent = noteTitle.value.trim() || noteBodyHasContent() || userTags(savingNote).length > 0;
   if (!hasContent) {
     if (state.note === savingNote && state.note.id === null) state.note = null;
     state.dirty = false;
@@ -3287,6 +3351,7 @@ async function saveNoteNow() {
     if (savingNote.id === null && !queued) showToast("Note created");
     if (state.note === savingNote) {
       state.dirty = false;
+      if (savingNote._autoTags) updated._autoTags = savingNote._autoTags;
       state.note = updated;
       renderNoteDates(updated);
       setAutosave(queued ? "Saved on this device" : "Saved");
@@ -5336,14 +5401,17 @@ async function newNote() {
     return;
   }
   if (state.dirty) await saveNoteNow();
+  discardIfEmpty();
   disarmFolds();
   const folderId = state.context.type === "folder" ? state.context.id : null;
   const initialTags = state.context.type === "tag" ? [state.context.id] : [];
-  state.note = { id: null, title: "", body: "", folder_id: folderId, tags: initialTags };
+  state.note = { id: null, title: "", body: "", folder_id: folderId, tags: initialTags, _autoTags: initialTags.slice() };
   state.dirty = false;
   noteTitle.value = "";
   suppressUndoTracking = true;
   noteBody.innerHTML = "";
+  editorReady = true;
+  editedSinceOpen = false;
   armFolds([]);
   // Deferred to a microtask — see the comment on the equivalent pattern in openNote().
   queueMicrotask(() => {
