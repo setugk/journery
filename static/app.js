@@ -669,6 +669,7 @@ const SETTINGS_SECTION_LABELS = {
 const CHANGELOG = [
   { version: "1.33", date: "Dec 19, 2026", changes: [
     "Fold sections under a heading. Every heading has a small arrow beside it: tap it to tuck away everything below, down to the next heading of the same size or bigger, and tap again to bring it back. Sections start open, and a folded one stays folded on this device until you open it.",
+    "Typing three dashes makes a divider again on phones, even when the keyboard turns them into long dashes. Dashes typed in front of existing text stay as text.",
   ]},
   { version: "1.32", date: "Oct 29, 2026", changes: [
     "Cleaner spacing in notes. Paragraphs, headings, lists, checklists, code blocks and dividers now follow one set of spacing rules, so text after a list no longer sticks to it, and each heading sits with the text it introduces. The cursor in a new note now lines up with \"Start writing…\", on phones and desktop, even after you switch the line to a heading or quote. Bullet dots are a little larger, too.",
@@ -3374,6 +3375,51 @@ function mdLineBeforeCaret(block, range) {
   return line;
 }
 
+// Text on the current visual line AFTER the caret, up to the next <br> or block
+// edge. The fragment starts with partial copies of the caret's own containers, so
+// a block element met before any text is the rest of the caret's line: read it,
+// then stop.
+function mdLineAfterCaret(block, range) {
+  const post = document.createRange();
+  post.selectNodeContents(block);
+  try { post.setStart(range.startContainer, range.startOffset); } catch (_) { return null; }
+  let line = '', seen = false, done = false;
+  (function walk(node) {
+    for (const child of node.childNodes) {
+      if (done) return;
+      if (child.nodeName === 'BR') { done = true; return; }
+      if (MD_BLOCK_TAGS.has(child.nodeName)) {
+        if (!seen && child === node.firstChild) walk(child);
+        done = true;
+        return;
+      }
+      seen = true;
+      if (child.nodeType === Node.TEXT_NODE) line += child.textContent; else walk(child);
+    }
+  })(post.cloneContents());
+  return line;
+}
+
+// Three dashes on an otherwise empty line make a divider. Keyboards rarely hand
+// over three plain hyphens: iOS Smart Punctuation turns "--" into "—" as you type,
+// others give "–", and some slip in invisible marks. So a line counts as dashes
+// after whitespace and invisible characters are stripped, and a long dash weighs
+// two hyphens ("—-" = 3). Key presses are counted too, so three presses that a
+// keyboard collapses into a single dash still make a divider.
+const DASH_LINE_RE = /^[-\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]+$/;
+const LONG_DASH_RE = /[\u2012-\u2015\uFE58]/g;
+const cleanDashText = s => (s || '').replace(/[\s\u0000-\u001f\u007f\u00ad\u200b-\u200f\u2028-\u202f\u2060-\u206f\ufeff]/g, '');
+const dashWeight = s => DASH_LINE_RE.test(s) ? s.length + (s.match(LONG_DASH_RE) || []).length : 0;
+let dashPresses = 0;          // dash key presses on the current line, in a row
+let dashLineAfter = null;     // the line's cleaned text after the last dash press
+let dashPressPending = false; // a dash press is waiting for its input event
+let dashDeleteAt = 0;         // when a dash was last deleted (a keyboard swapping "-" for "—")
+function isDashDivider(block, range) {
+  const before = cleanDashText(mdLineBeforeCaret(block, range));
+  if (!DASH_LINE_RE.test(before) || cleanDashText(mdLineAfterCaret(block, range))) return false;
+  return dashWeight(before) >= 3 || dashPresses >= 3;
+}
+
 // Block-level tag names that act as a "line" boundary inside an editor block —
 // used by mdInsertDivider so a block containing nested block children (not just
 // <br>-joined inline runs) still splits at the right line instead of the whole
@@ -3780,6 +3826,33 @@ noteBody.addEventListener('beforeinput', e => {
   }
 });
 
+// Count dash presses. A press that replaces dashes (the keyboard rewriting "-" as
+// "—") or follows a dash deleted a moment ago (the same swap done as delete +
+// insert) continues the run; anything else typed resets it.
+noteBody.addEventListener('beforeinput', e => {
+  const t = e.inputType;
+  const isDash = t.startsWith('insert') && DASH_LINE_RE.test(cleanDashText(e.data));
+  dashPressPending = false;
+  if (!isDash && t !== 'deleteContentBackward') { dashPresses = 0; return; }
+  const block = mdActiveBlock();
+  const sel = window.getSelection();
+  if (!block || !sel || !sel.rangeCount || currentLi()) { dashPresses = 0; return; }
+  const tr = e.getTargetRanges ? e.getTargetRanges()[0] : null;
+  const r = sel.getRangeAt(0);
+  const end = tr ? { startContainer: tr.endContainer, startOffset: tr.endOffset }
+                 : { startContainer: r.endContainer, startOffset: r.endOffset };
+  const upTo = cleanDashText(mdLineBeforeCaret(block, end));
+  if (isDash && (upTo === '' || DASH_LINE_RE.test(upTo))) {
+    const goesOn = upTo !== '' ? upTo === dashLineAfter : performance.now() - dashDeleteAt < 80;
+    dashPresses = (goesOn ? dashPresses : dashWeight(upTo)) + 1;
+    dashPressPending = true;
+  } else if (t === 'deleteContentBackward' && DASH_LINE_RE.test(upTo)) {
+    dashDeleteAt = performance.now();
+  } else {
+    dashPresses = 0;
+  }
+});
+
 // beforeinput fires BEFORE the character lands in the DOM.
 // e.data is the exact character the user is typing — reliable on iOS virtual keyboard.
 noteBody.addEventListener('beforeinput', e => {
@@ -3807,18 +3880,20 @@ noteBody.addEventListener('beforeinput', e => {
     if (/^\d+\.$/.test(before))            { e.preventDefault(); mdMakeList(before.length, 'ol', parseInt(before, 10)); return; }
     return;
   }
-  // Third dash → divider (catches "--" + "-", and "–" + "-" after iOS autocorrect).
-  // Line-aware (like the list check) so it fires on a <br>-joined line too, not
-  // only a line that's its own block.
-  if (char === '-') {
+  // The dash press that completes three → divider, before the dash lands.
+  // Line-aware (like the list check) so it fires on a <br>-joined line too. Other
+  // deliveries (a keyboard replacing earlier dashes) are caught on input below.
+  if (DASH_LINE_RE.test(cleanDashText(char))) {
     const sel = window.getSelection();
-    if (!sel || !sel.rangeCount) return;
+    if (!sel || !sel.rangeCount || !sel.isCollapsed) return;
     const range = sel.getRangeAt(0);
-    const cur = (mdLineBeforeCaret(block, range) || '').trim();
-    // Third dash → divider. "--" (literal) OR a single en/em-dash (iOS smart
-    // punctuation collapses two hyphens into one "–"/"—") both mean two dashes so
-    // far, so a third makes three.
-    if (cur === '--' || cur === '–' || cur === '—') { e.preventDefault(); mdInsertDivider(block, range); }
+    const before = cleanDashText(mdLineBeforeCaret(block, range)) + cleanDashText(char);
+    if (cleanDashText(mdLineAfterCaret(block, range))) return;
+    if (dashWeight(before) >= 3 || (DASH_LINE_RE.test(before) && dashPresses >= 3)) {
+      e.preventDefault();
+      dashPresses = 0; dashPressPending = false;
+      mdInsertDivider(block, range);
+    }
   }
 });
 
@@ -3898,10 +3973,12 @@ noteBody.addEventListener("input", () => {
     const range = sel && sel.rangeCount ? sel.getRangeAt(0) : null;
     // Divider check is line-aware (works on a <br>-joined line); the list
     // fallbacks stay whole-block (they only ever rescue a truly empty line).
-    const line  = (range ? (mdLineBeforeCaret(block, range) || '') : raw).trim();
-    // Only THREE-dash equivalents — NOT a bare "—"/"–", which is just two dashes
-    // after iOS autocorrect (and also stops em-dashes in prose becoming dividers).
-    if (['---', '—-', '–-', '——'].includes(line)) {
+    // A bare "—"/"–" is two dashes after iOS autocorrect, not three, unless three
+    // presses made it.
+    if (dashPressPending && range) dashLineAfter = cleanDashText(mdLineBeforeCaret(block, range));
+    dashPressPending = false;
+    if (range && isDashDivider(block, range)) {
+      dashPresses = 0;
       mdInsertDivider(block, range);
     } else if (raw === '* ' || raw === '- ') {
       mdInsertList(block, 'ul');
